@@ -22,6 +22,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 class BubbleService : Service() {
     private lateinit var windowManager: WindowManager
@@ -31,9 +32,9 @@ class BubbleService : Service() {
     private var lastMessage: String = ""
     private var sourcePackage: String = ""
 
-    private val colorListener =
+    private val appearanceListener =
         SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-            if (key == PREF_COLOR) updateBubbleColor()
+            if (key in BubblePrefs.BUBBLE_KEYS) updateBubble()
         }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -41,8 +42,8 @@ class BubbleService : Service() {
     override fun onCreate() {
         super.onCreate()
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.registerOnSharedPreferenceChangeListener(colorListener)
+        prefs = BubblePrefs.get(this)
+        prefs.registerOnSharedPreferenceChangeListener(appearanceListener)
         startForeground(NOTIFICATION_ID, buildNotification())
     }
 
@@ -77,21 +78,17 @@ class BubbleService : Service() {
     }
 
     private fun showBubble() {
-        val view = bubbleView
-        if (view == null) {
+        if (bubbleView == null) {
             val created = TextView(this).apply {
                 text = "B"
-                setTextColor(Color.WHITE)
-                textSize = 18f
                 gravity = Gravity.CENTER
                 isClickable = true
                 setOnClickListener { openSourceApp() }
-                background = circleDrawable(currentColor())
                 setOnTouchListener(DragListener())
             }
             val params = WindowManager.LayoutParams(
-                dp(56),
-                dp(56),
+                dp(size()),
+                dp(size()),
                 overlayType(),
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
@@ -101,15 +98,85 @@ class BubbleService : Service() {
                 x = dp(16)
                 y = dp(120)
             }
-            windowManager.addView(created, params)
             bubbleView = created
             bubbleParams = params
-        } else {
-            updateBubbleColor()
+            windowManager.addView(created, params)
         }
-
+        applyAppearance()
         if (lastMessage.isNotBlank()) {
-            view?.contentDescription = lastMessage
+            bubbleView?.contentDescription = lastMessage
+        }
+    }
+
+    private fun updateBubble() {
+        if (bubbleView != null) applyAppearance()
+    }
+
+    private fun applyAppearance() {
+        val view = bubbleView ?: return
+        val params = bubbleParams ?: return
+
+        val color = currentColor()
+        val sizePx = dp(size())
+        params.width = sizePx
+        params.height = sizePx
+        applyBlur(params)
+
+        view.textSize = (size() * 0.32f).coerceAtLeast(14f)
+        view.setTextColor(if (Color.luminance(color) > 0.5f) Color.BLACK else Color.WHITE)
+        view.background = bubbleDrawable(color)
+        windowManager.updateViewLayout(view, params)
+    }
+
+    private fun currentColor(): Int {
+        val red = prefs.getInt(BubblePrefs.BUBBLE_RED, BubblePrefs.DEFAULT_RED)
+        val green = prefs.getInt(BubblePrefs.BUBBLE_GREEN, BubblePrefs.DEFAULT_GREEN)
+        val blue = prefs.getInt(BubblePrefs.BUBBLE_BLUE, BubblePrefs.DEFAULT_BLUE)
+        val alphaPercent = prefs.getInt(BubblePrefs.BUBBLE_ALPHA, BubblePrefs.DEFAULT_ALPHA)
+        val alpha = (alphaPercent * 255 / 100).coerceIn(0, 255)
+        val contrast = prefs.getInt(BubblePrefs.BUBBLE_CONTRAST, BubblePrefs.DEFAULT_CONTRAST) / 100f
+        val saturation =
+            prefs.getInt(BubblePrefs.BUBBLE_SATURATION, BubblePrefs.DEFAULT_SATURATION) / 100f
+        val brightness =
+            prefs.getInt(BubblePrefs.BUBBLE_BRIGHTNESS, BubblePrefs.DEFAULT_BRIGHTNESS) / 100f
+
+        val hsv = FloatArray(3)
+        Color.colorToHSV(Color.rgb(red, green, blue), hsv)
+        hsv[1] = (hsv[1] * saturation).coerceIn(0f, 1f)
+        hsv[2] = (hsv[2] * brightness).coerceIn(0f, 1f)
+        val base = Color.HSVToColor(hsv)
+
+        return Color.argb(
+            alpha,
+            adjustContrast(Color.red(base), contrast),
+            adjustContrast(Color.green(base), contrast),
+            adjustContrast(Color.blue(base), contrast)
+        )
+    }
+
+    private fun adjustContrast(channel: Int, contrast: Float): Int =
+        (((channel - 128f) * contrast) + 128f).roundToInt().coerceIn(0, 255)
+
+    private fun bubbleDrawable(color: Int): GradientDrawable {
+        val sharpness =
+            prefs.getInt(BubblePrefs.BUBBLE_SHARPNESS, BubblePrefs.DEFAULT_SHARPNESS)
+        val borderAlpha = (sharpness * 255 / 100).coerceIn(0, 255)
+        val borderColor = if (Color.luminance(color) > 0.5f) {
+            Color.argb(borderAlpha, 0, 0, 0)
+        } else {
+            Color.argb(borderAlpha, 255, 255, 255)
+        }
+        return GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(color)
+            if (borderAlpha > 0) setStroke(dp(2).coerceAtLeast(1), borderColor)
+        }
+    }
+
+    private fun applyBlur(params: WindowManager.LayoutParams) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val blur = prefs.getInt(BubblePrefs.BUBBLE_BLUR, BubblePrefs.DEFAULT_BLUR)
+            runCatching { params.setBlurBehindRadius(dp(blur)) }
         }
     }
 
@@ -126,17 +193,8 @@ class BubbleService : Service() {
         }
     }
 
-    private fun updateBubbleColor() {
-        bubbleView?.background = circleDrawable(currentColor())
-    }
-
-    private fun currentColor(): Int =
-        prefs.getInt(PREF_COLOR, Color.parseColor("#25D366"))
-
-    private fun circleDrawable(color: Int) = GradientDrawable().apply {
-        shape = GradientDrawable.OVAL
-        setColor(color)
-    }
+    private fun size(): Int =
+        prefs.getInt(BubblePrefs.BUBBLE_SIZE, BubblePrefs.DEFAULT_SIZE)
 
     @Suppress("DEPRECATION")
     private fun overlayType(): Int =
@@ -193,7 +251,7 @@ class BubbleService : Service() {
     }
 
     override fun onDestroy() {
-        prefs.unregisterOnSharedPreferenceChangeListener(colorListener)
+        prefs.unregisterOnSharedPreferenceChangeListener(appearanceListener)
         bubbleView?.let { view ->
             runCatching { windowManager.removeView(view) }
         }
@@ -207,7 +265,5 @@ class BubbleService : Service() {
         const val EXTRA_PACKAGE = "extra_package"
         private const val CHANNEL_ID = "bubble_service"
         private const val NOTIFICATION_ID = 1
-        private const val PREFS_NAME = "BubblePrefs"
-        private const val PREF_COLOR = "bubble_color"
     }
 }
